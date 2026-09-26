@@ -1,0 +1,22 @@
+# The sdist is what a downstream packager and a `pip download --no-binary`
+# user get. Ship the things that make the package verifiable and usable from
+# that tarball, not just the importable module.
+
+include LICENSE
+include README.md
+include design.md
+include pyproject.toml
+
+# Tests and examples are deliberately excluded from the wheel (they'd bloat
+# every install), but they belong in the sdist: the README tells users to run
+# `python examples/basic_usage.py`, and the tests are how the claims in it get
+# checked.
+recursive-include examples *.py
+recursive-include tests *.py
+
+# Never ship interpreter- or machine-specific leftovers, whatever git thinks.
+global-exclude __pycache__
+global-exclude *.py[cod]
+prune .pytest_cache
+prune build
+prune dist

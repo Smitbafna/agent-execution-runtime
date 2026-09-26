@@ -164,7 +164,9 @@
   still read back: every new field defaults.
 - `examples/retries.py` walks through all of it, including a child process that
   dies during a backoff.
-- **Note:** `__pycache__/*.pyc` files are tracked in git in this repo. I left that alone, but you'll want a `.gitignore` and `git rm -r --cached` at some point.
+- **Note:** `__pycache__/*.pyc` files used to be tracked in this repo. They are now
+  removed from the index (`git rm -r --cached`) and a `.gitignore` covers them,
+  along with `*.egg-info/`, `dist/` and the `*.db` files the runtime writes.
 
 ## Milestone 4C, in the same spirit
 
@@ -186,3 +188,145 @@
   change in this milestone that touches a pre-existing invariant, and it exists
   because `cancel()` is documented as callable from another thread -- see
   decision 15 above.
+## API reference
+
+The README stays short on purpose. This is the consolidated surface it points
+at, kept here so the short version loses nothing.
+
+### Events
+
+```text
+ExecutionStarted
+  ToolRequested           the logical call: tool, arguments, call_id, policy, deadline
+    ToolStarted           attempt = 1
+      ToolCompleted       attempt = 1
+    ToolFailed            attempt = 1
+    ToolRetryScheduled    attempt = 2      <- committed before the wait, not after
+    ToolStarted           attempt = 2
+      ToolCompleted       attempt = 2
+    ToolTimedOut          timeout, timeout_mode, enforced = True | False
+    ToolCancelled
+ExecutionCompleted | ExecutionFailed | ExecutionCancelled
+```
+
+### Recovery
+
+| | |
+| --- | --- |
+| `runtime.resume(id)` | rebuilds state from the latest checkpoint plus the events after it; with no checkpoint it replays the whole journal |
+| `runtime.reconstruct_state(id)` | folds the **entire** journal — the ground truth a checkpointed recovery is checked against |
+| `runtime.recovery_info(id)` | what recovery used, what it replayed, and what a crash left unfinished |
+| `execution.checkpoint()` | persists current state with the latest event's sequence, in one transaction |
+| `execution.incomplete_tools` | tool calls the journal never recorded an outcome for |
+| `execution.resolve_recovery(call_id, action)` | `mark_completed`, `mark_failed` or `cancel` |
+| `execution.mark_cancelled(reason)` | ends an execution deliberately, with `CANCELLED` |
+
+`RecoveryState` is the one-line answer to "what should a restart do about this?":
+
+| `RecoveryState` | When | What happens |
+| --- | --- | --- |
+| `COMPLETED` / `FAILED` / `CANCELLED` | the journal recorded a decision | returned as it stands; a cancelled execution is not resumed |
+| `RECOVERY_REQUIRED` | an open tool call, or a key whose effect may have happened | an explicit decision; nothing is re-run |
+| `RETRYABLE` | a retry was scheduled and has not started | carry it on with `continue_pending_retry` |
+| `RUNNING` | ordinary in-flight work | carry on |
+
+Ambiguity outranks a pending retry, and a recorded terminal decision outranks
+both: overriding a deliberate cancellation would itself be a guess.
+
+```python
+info = runtime.recovery_info(execution_id)
+info.recovery_state        # RecoveryState.RECOVERY_REQUIRED
+info.timed_out_calls       # calls that ran out of time
+info.unenforced_timeouts   # the ones the runtime could not prove stopped
+info.cancelled_calls       # calls stopped on purpose
+```
+
+### Replay
+
+| | |
+| --- | --- |
+| `runtime.replay(id)` | replay a whole execution; returns a `ReplayResult` |
+| `runtime.replay(id, from_sequence=N)` | replay only what came after `N` |
+| `runtime.replay_engine(id)` | drive the replay yourself, one call at a time |
+| `result.matched` | the replayed state equals the original |
+| `result.final_state` / `result.state` | the state the replay derived |
+| `result.events_replayed` / `result.tools_replayed` | how much was replayed |
+| `result.steps` | the in-memory trace of what was served |
+| `result.journal_unchanged` | replay is read-only, and says so |
+
+`ReplayMismatchError.kind` is stable and machine-readable: `tool_name`,
+`arguments`, `sequence`, `unexpected_tool_call`, `missing_recorded_call`,
+`missing_recorded_outcome`, `state`, `journal_mutated`.
+
+Replay is not a shortcut that loads the stored final answer. It re-executes the
+runtime's own logic with two substitutions:
+
+| | original run | replay |
+| --- | --- | --- |
+| tool runner | `NORMAL` — invokes the function | `REPLAY` — returns the recorded outcome |
+| journal | SQLite | in memory, so the original is never touched |
+
+Because the logic really re-runs, the replayed state is *derived* rather than
+copied — which is what makes a divergence visible at all.
+
+### Retries
+
+| | |
+| --- | --- |
+| `RetryPolicy(max_attempts, initial_delay, multiplier, max_delay)` | immutable; `should_retry(error, attempt)`, `delay(attempt)` |
+| `RetryPolicy.none()` / `NO_RETRY` | the default: exactly one attempt |
+| `RetryableToolError` / `PermanentToolError` | the explicit classification |
+| `retry_on_unknown=True` | opt into retrying exceptions the tool did not classify |
+| `execution.call(name, retry_policy=...)` | call-level policy, beats the tool's |
+| `execution.pending_retries` | retries scheduled but not started |
+| `execution.continue_pending_retry(call_id)` | carry one on after a crash |
+| `Runtime(..., sleeper=...)` | how backoff waits; `RecordingSleeper` in tests |
+| `ToolCall.attempt` / `.attempts` / `.pending_retry` | the attempt semantics in the state |
+
+### Idempotency
+
+| | key state | what `call` does |
+| --- | --- | --- |
+| first use | *no record* | claims the key, runs the tool, stores the outcome |
+| duplicate | `COMPLETED` | returns the stored result, **runs nothing** |
+| after a crash | `PENDING` | raises `IdempotencyRecoveryRequiredError` |
+| after a recorded failure | `FAILED` | raises `IdempotencyKeyFailedError` |
+| after `resolve_idempotency(..., "retry")` | `PENDING` + authorized | runs the tool, once |
+
+| | |
+| --- | --- |
+| uniqueness | `idempotency_key` is the PRIMARY KEY: two local executions cannot both hold a claim |
+| atomicity | claiming, resolving and consuming an authorization each happen in one `IMMEDIATE` transaction |
+| concurrency | two local writers serialize on SQLite's write lock; one wins, the other sees the claim |
+| *not* covered | anything about the external world — a `PENDING` key after a crash may or may not correspond to a request that succeeded |
+
+There is no distributed lock here, and no claim about two machines. The
+concurrency guarantee is exactly "one local writer per key".
+
+`ReplayIdempotencyGuard` has no store behind it, so a replay cannot claim a key,
+insert a `PENDING` record, overwrite a result, or execute a tool — there is no
+code path from a replay to the database.
+
+### Timeout enforcement, and the message a refusal produces
+
+```text
+Cannot enforce a 1.0s timeout on tool 'unstoppable': it is a synchronous
+function with no cancellation token, and Python cannot terminate a running
+thread. Write it as 'async def' so a deadline can cancel it, or declare a
+'cancel_token' parameter so the runtime can ask it to stop.
+```
+
+The `enforced` flag is the honest report of what the runtime could prove:
+
+* `enforced=True` — the tool was really stopped. The external effect did not
+  complete, so a keyed call is settled `FAILED` and the failure is known.
+* `enforced=False` — the runtime asked a thread to stop and it did not. The side
+  effect may still have happened, so a keyed call is left `PENDING` and the
+  execution reports `RECOVERY_REQUIRED`.
+
+Replay reproduces reliability events without running anything or waiting: a
+recorded timeout is served from the journal (a replayed five-second timeout costs
+no time), a recorded cancellation is a fact to reproduce rather than an
+instruction to carry out, and a recorded retry is reproduced from the journal
+rather than re-decided. `ReplayToolRunner.run` accepts the deadline and the token
+and discards both: it has no function to call, so it has nothing to stop.

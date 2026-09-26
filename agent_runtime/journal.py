@@ -125,6 +125,156 @@ class EventJournal:
         rows = self.store.query_all("SELECT DISTINCT execution_id FROM events ORDER BY execution_id")
         return [row["execution_id"] for row in rows]
 
+    def get_events_before(
+        self, execution_id: str, before_sequence: int
+    ) -> list[Event]:
+        """Events with sequence strictly before ``before_sequence``, ordered by sequence.
+
+        Returns all events whose sequence is less than the given sequence number.
+        """
+        rows = self.store.query_all(
+            "SELECT * FROM events WHERE execution_id = ? AND sequence < ? ORDER BY sequence ASC",
+            (execution_id, before_sequence),
+        )
+        return [self._row_to_event(row) for row in rows]
+
+    def get_events_after(
+        self, execution_id: str, after_sequence: int
+    ) -> list[Event]:
+        """Events with sequence strictly after ``after_sequence``, ordered by sequence.
+
+        Returns all events whose sequence is greater than the given sequence number.
+        """
+        rows = self.store.query_all(
+            "SELECT * FROM events WHERE execution_id = ? AND sequence > ? ORDER BY sequence ASC",
+            (execution_id, after_sequence),
+        )
+        return [self._row_to_event(row) for row in rows]
+
+    def get_events_between(
+        self, execution_id: str, start_sequence: int, end_sequence: int
+    ) -> list[Event]:
+        """Events within a sequence range [start_sequence, end_sequence], inclusive, ordered by sequence.
+
+        Returns all events whose sequence is between start and end (inclusive).
+        """
+        rows = self.store.query_all(
+            "SELECT * FROM events WHERE execution_id = ? AND sequence BETWEEN ? AND ? ORDER BY sequence ASC",
+            (execution_id, start_sequence, end_sequence),
+        )
+        return [self._row_to_event(row) for row in rows]
+
+    def get_latest_events(self, execution_id: str, n: int) -> list[Event]:
+        """The latest N events for an execution, ordered by sequence.
+
+        Returns the N most recent events. If the execution has fewer than N events,
+        all events are returned.
+        """
+        rows = self.store.query_all(
+            "SELECT * FROM events WHERE execution_id = ? ORDER BY sequence DESC LIMIT ?",
+            (execution_id, n),
+        )
+        # Return in sequence order (ascending)
+        events = [self._row_to_event(row) for row in reversed(rows)]
+        return events
+
+    def count_events_filtered(
+        self, execution_id: str,
+        *,
+        event_type: EventType | str | None = None,
+        start_sequence: int | None = None,
+        end_sequence: int | None = None,
+        start_timestamp: str | None = None,
+        end_timestamp: str | None = None,
+    ) -> int:
+        """Count events matching the same filter criteria as filter_events.
+
+        Args:
+            Same as filter_events.
+
+        Returns:
+            The number of events matching the filter criteria.
+        """
+        queries: list[str] = ["execution_id = ?"]
+        params: list[Any] = [execution_id]
+
+        if event_type is not None:
+            queries.append("event_type = ?")
+            params.append(event_type)
+
+        if start_sequence is not None:
+            queries.append("sequence >= ?")
+            params.append(start_sequence)
+
+        if end_sequence is not None:
+            queries.append("sequence <= ?")
+            params.append(end_sequence)
+
+        if start_timestamp is not None:
+            queries.append("timestamp >= ?")
+            params.append(start_timestamp)
+
+        if end_timestamp is not None:
+            queries.append("timestamp <= ?")
+            params.append(end_timestamp)
+
+        sql = f"SELECT COUNT(*) AS total FROM events WHERE {' AND '.join(queries)}"
+        row = self.store.query_all(sql, params)[0]
+        return int(row["total"])
+
+    def filter_events(
+        self,
+        execution_id: str,
+        *,
+        event_type: EventType | str | None = None,
+        start_sequence: int | None = None,
+        end_sequence: int | None = None,
+        start_timestamp: str | None = None,
+        end_timestamp: str | None = None,
+    ) -> list[Event]:
+        """Filter events for an execution by various criteria.
+
+        Filtering happens at the persistence/query layer using SQL WHERE clauses,
+        rather than loading the entire journal into memory and filtering in Python.
+
+        Args:
+            execution_id: The execution to filter events for.
+            event_type: Optional event type to filter by.
+            start_sequence: Only include events with sequence >= this value.
+            end_sequence: Only include events with sequence <= this value.
+            start_timestamp: Only include events with timestamp >= this value (ISO-8601).
+            end_timestamp: Only include events with timestamp <= this value (ISO-8601).
+
+        Returns:
+            A list of matching events, ordered by sequence.
+        """
+        queries: list[str] = ["execution_id = ?"]
+        params: list[Any] = [execution_id]
+
+        if event_type is not None:
+            queries.append("event_type = ?")
+            params.append(event_type)
+
+        if start_sequence is not None:
+            queries.append("sequence >= ?")
+            params.append(start_sequence)
+
+        if end_sequence is not None:
+            queries.append("sequence <= ?")
+            params.append(end_sequence)
+
+        if start_timestamp is not None:
+            queries.append("timestamp >= ?")
+            params.append(start_timestamp)
+
+        if end_timestamp is not None:
+            queries.append("timestamp <= ?")
+            params.append(end_timestamp)
+
+        sql = f"SELECT * FROM events WHERE {' AND '.join(queries)} ORDER BY sequence ASC"
+        rows = self.store.query_all(sql, params)
+        return [self._row_to_event(row) for row in rows]
+
     # -- internals ------------------------------------------------------------
 
     @staticmethod

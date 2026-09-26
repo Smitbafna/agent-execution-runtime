@@ -68,6 +68,8 @@ from __future__ import annotations
 
 from .cancellation import CANCEL_TOKEN_PARAMETER, CancellationToken
 from .events import Event, EventType, describe_error
+from .journal import EventJournal
+from .runtime import Runtime
 from .exceptions import (
     AgentRuntimeError,
     DuplicateSequenceError,
@@ -197,6 +199,10 @@ from .timeout import (
 )
 from .tools import Tool, ToolRegistry, tool
 
+#: The single source of truth for the package version. ``pyproject.toml``
+#: declares this ``dynamic`` and reads it back through
+#: ``[tool.setuptools.dynamic]``, so the built artifact can never disagree with
+#: what ``agent_runtime.__version__`` reports at runtime.
 __version__ = "0.6.0"
 
 __all__ = [

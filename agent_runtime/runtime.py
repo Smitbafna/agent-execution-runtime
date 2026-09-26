@@ -185,6 +185,97 @@ class Runtime:
             idempotency=self._idempotency_guard,
         )
 
+    def inspect(self, execution_id: str) -> InspectionResult:
+        """Inspect an execution by its execution ID and return a read-only inspection result.
+
+        This is a convenience method that wraps :func:`agent_runtime.inspection.inspect_execution`,
+        using this runtime's journal and checkpoint store.
+
+        The inspection is read-only: it never appends journal events, never changes
+        execution status, never modifies checkpoints, never executes tools, never
+        triggers retries, and never changes recovery state.
+
+        Args:
+            execution_id: The execution identifier (``exec_...``) to inspect.
+
+        Returns:
+            An InspectionResult containing the execution's current persisted state.
+
+        Raises:
+            ExecutionNotFoundError: When no execution exists with the given ID.
+            CorruptCheckpointError: When a checkpoint cannot be read back.
+            StorageError: When database access fails.
+        """
+        from agent_runtime.inspection import inspect_execution
+
+        return inspect_execution(
+            execution_id,
+            journal=self.journal,
+            checkpoints=self.checkpoints,
+            store=self.store,
+        )
+
+    def inspect_events(
+        self,
+        execution_id: str,
+        *,
+        limit: int = 50,
+        offset: int = 0,
+        event_type: EventType | str | None = None,
+    ) -> list[Event]:
+        """Inspect events for an execution with pagination and filtering.
+
+        A read-only operation that retrieves events from the execution's journal,
+        supporting pagination, event type filtering, and sequence-based filtering.
+
+        Args:
+            execution_id: The execution identifier (``exec_...``) to inspect.
+            limit: Maximum number of events to return. Defaults to 50.
+            offset: Number of events to skip from the beginning. Defaults to 0.
+            event_type: Optional event type to filter by.
+
+        Returns:
+            A list of :class:`~agent_runtime.events.Event` objects, ordered by sequence.
+
+        Raises:
+            ExecutionNotFoundError: When no execution exists with the given ID.
+            ValueError: When limit or offset are invalid (negative or zero).
+        """
+        if limit <= 0:
+            raise ValueError(f"limit must be positive, got {limit}")
+        if offset < 0:
+            raise ValueError(f"offset must be non-negative, got {offset}")
+
+        journal = self.journal
+
+        # First, check if the execution exists
+        if not journal.has_execution(execution_id):
+            from .exceptions import ExecutionNotFoundError
+
+            raise ExecutionNotFoundError(
+                f"No journal found for execution {execution_id!r}"
+            )
+
+        # Build the base query: get all events, then apply pagination
+        all_events = journal.get_events(execution_id)
+
+        # Apply event type filter if specified
+        if event_type is not None:
+            all_events = journal.filter_events(
+                execution_id,
+                event_type=event_type,
+            )
+
+        # Apply pagination
+        total = len(all_events)
+        if offset >= total:
+            return []
+
+        # Apply limit, ensuring we don't go past the end
+        limited_events = all_events[offset : offset + limit]
+
+        return limited_events
+
     def cancel(self, execution_id: str, reason: Any = None) -> Execution:
         """Cancel a running execution from outside it, and journal that fact.
 

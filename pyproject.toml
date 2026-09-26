@@ -1,20 +1,26 @@
 [build-system]
-requires = ["setuptools>=68"]
+# 77+ for PEP 639: License-Expression / license-files in the published metadata.
+requires = ["setuptools>=77"]
 build-backend = "setuptools.build_meta"
 
 [project]
 name = "agent-execution-runtime"
-version = "0.5.0"
-description = "A durable, event-sourced execution runtime for AI agents (Milestone 4C: timeouts, cancellation, reliability)"
+# Single source of truth: read from agent_runtime.__version__ so the two can
+# never drift again. Bump __init__.py and the built artifact follows.
+dynamic = ["version"]
+description = "Durable, event-sourced execution runtime for AI agents: crash recovery, deterministic replay, retries with backoff, idempotent side effects, timeouts and cancellation."
 readme = "README.md"
 requires-python = ">=3.12"
-license = { text = "MIT" }
+license = "MIT"
+license-files = ["LICENSE"]
 keywords = [
     "event-sourcing", "journal", "checkpoints", "recovery", "retries",
     "backoff", "idempotency", "timeouts", "cancellation", "agents",
     "runtime", "durability",
 ]
 classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Intended Audience :: Developers",
     "Programming Language :: Python :: 3",
     "Programming Language :: Python :: 3.12",
     "Programming Language :: Python :: 3.13",
@@ -30,6 +36,9 @@ dev = ["pytest>=8.0"]
 
 [tool.setuptools]
 packages = ["agent_runtime"]
+
+[tool.setuptools.dynamic]
+version = { attr = "agent_runtime.__version__" }
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
