@@ -27,14 +27,21 @@ from __future__ import annotations
 import argparse
 import json
 import sys
-from typing import Any, Sequence, TextIO
+from collections.abc import Sequence
+from typing import Any, TextIO
 
-from .exceptions import AgentRuntimeError, ReplayMismatchError
+from .exceptions import (
+    AgentRuntimeError,
+    CorruptCheckpointError,
+    ExecutionNotFoundError,
+    ReplayMismatchError,
+)
 from .idempotency import IDEMPOTENCY_ACTIONS, IdempotencyRecord, IdempotencyStatus
+from .inspection import inspect_tool_call
 from .replay import ReplayStep
 from .runtime import Runtime
 
-__all__ = ["main", "build_parser"]
+__all__ = ["build_parser", "main"]
 
 DEFAULT_DB = "agent.db"
 
@@ -165,6 +172,166 @@ def build_parser() -> argparse.ArgumentParser:
         "--reason", metavar="TEXT", help="Why. Recorded with the cancellation."
     )
     cancel.set_defaults(handler=_cmd_cancel)
+
+    # --- inspect ---
+    inspect_cmd = subcommands.add_parser(
+        "inspect",
+        help="Inspect an execution's current persisted state.",
+        description=(
+            "Display execution details including status, recovery state, journal "
+            "sequence, checkpoint information, tool calls, and recovery "
+            "requirements. All data is read from the journal and checkpoint store "
+            "without modifying any state."
+        ),
+    )
+    inspect_cmd.add_argument("execution_id", help="Execution id to inspect (exec_...)")
+    inspect_cmd.add_argument(
+        "--json",
+        action="store_true",
+        help="Print the inspection result as valid JSON.",
+    )
+    inspect_cmd.add_argument(
+        "--detailed",
+        action="store_true",
+        help="Show detailed output including tool calls, retry info, and checkpoint details.",
+    )
+    inspect_cmd.set_defaults(handler=_cmd_inspect)
+
+    # --- events ---
+    events_cmd = subcommands.add_parser(
+        "events",
+        help="Inspect the journal events for an execution.",
+        description=(
+            "Display events from the execution's journal with pagination and "
+            "filtering support. Events are shown in deterministic sequence order."
+        ),
+    )
+    events_cmd.add_argument("execution_id", help="Execution id to inspect (exec_...)")
+    events_cmd.add_argument(
+        "--limit",
+        type=int,
+        default=50,
+        metavar="N",
+        help="Maximum number of events to return (default: 50).",
+    )
+    events_cmd.add_argument(
+        "--offset",
+        type=int,
+        default=0,
+        metavar="N",
+        help="Number of events to skip from the beginning (default: 0).",
+    )
+    events_cmd.add_argument(
+        "--type",
+        choices=[
+            "ExecutionStarted",
+            "ExecutionCompleted",
+            "ExecutionFailed",
+            "ExecutionCancelled",
+            "ToolRequested",
+            "ToolStarted",
+            "ToolCompleted",
+            "ToolFailed",
+            "ToolRetryScheduled",
+            "ToolCancelled",
+            "ToolTimedOut",
+        ],
+        help="Filter by event type.",
+    )
+    events_cmd.add_argument(
+        "--after",
+        type=int,
+        metavar="N",
+        help="Only events after this sequence number.",
+    )
+    events_cmd.add_argument(
+        "--before",
+        type=int,
+        metavar="N",
+        help="Only events before this sequence number.",
+    )
+    events_cmd.add_argument(
+        "--json",
+        action="store_true",
+        help="Print the events as valid JSON.",
+    )
+    events_cmd.set_defaults(handler=_cmd_events)
+
+    # --- tools ---
+    tools_cmd = subcommands.add_parser(
+        "tools",
+        help="Inspect tool calls for an execution.",
+        description=(
+            "Display tool calls from the execution's history with optional "
+            "filtering by name and/or status. Each tool call has a stable "
+            "call_id across its retries."
+        ),
+    )
+    tools_cmd.add_argument("execution_id", help="Execution id to inspect (exec_...)")
+    tools_cmd.add_argument(
+        "--name",
+        help="Filter by tool name.",
+    )
+    tools_cmd.add_argument(
+        "--status",
+        choices=[
+            "REQUESTED",
+            "STARTED",
+            "COMPLETED",
+            "FAILED",
+            "RETRYING",
+            "CANCELLED",
+            "TIMED_OUT",
+        ],
+        help="Filter by tool call status.",
+    )
+    tools_cmd.add_argument(
+        "--json",
+        action="store_true",
+        help="Print the tool calls as valid JSON.",
+    )
+    tools_cmd.add_argument(
+        "--call",
+        help="Inspect a specific tool call by call_id.",
+    )
+    tools_cmd.set_defaults(handler=_cmd_tools)
+
+    # --- retries ---
+    retries_cmd = subcommands.add_parser(
+        "retries",
+        help="Inspect retry history for a tool call.",
+        description=(
+            "Display retry information for a specific tool call including "
+            "attempt numbers, statuses, failure reasons, retry delays, and "
+            "scheduled retry information. Does not trigger any retries."
+        ),
+    )
+    retries_cmd.add_argument("execution_id", help="Execution id (exec_...)")
+    retries_cmd.add_argument("tool_call_id", help="Tool call id (call_...)")
+    retries_cmd.add_argument(
+        "--json",
+        action="store_true",
+        help="Print the retry history as valid JSON.",
+    )
+    retries_cmd.set_defaults(handler=_cmd_retries)
+
+    # --- checkpoint ---
+    checkpoint_cmd = subcommands.add_parser(
+        "checkpoint",
+        help="Inspect checkpoint for an execution.",
+        description=(
+            "Display checkpoint availability and metadata including sequence, "
+            "creation timestamp, integrity validation, and whether the checkpoint "
+            "is older than the latest journal event. Does not modify checkpoint data."
+        ),
+    )
+    checkpoint_cmd.add_argument("execution_id", help="Execution id to inspect (exec_...)")
+    checkpoint_cmd.add_argument(
+        "--json",
+        action="store_true",
+        help="Print the checkpoint info as valid JSON.",
+    )
+    checkpoint_cmd.set_defaults(handler=_cmd_checkpoint)
 
     return parser
 
@@ -333,7 +500,7 @@ def _cmd_idempotency_resolve(runtime: Runtime, args: argparse.Namespace, out: Te
 def _record_line(record: IdempotencyRecord) -> str:
     """One human-readable line per record, honest about what is unresolved."""
     return (
-        f"{record.idempotency_key:<28} {str(record.status):<10} "
+        f"{record.idempotency_key:<28} {record.status!s:<10} "
         f"attempts={record.attempts}  {record.tool_name}({record.call_id})"
         + (f"  retry authorized x{record.retry_authorized}" if record.retry_authorized else "")
     )
@@ -358,11 +525,420 @@ def _cmd_cancel(runtime: Runtime, args: argparse.Namespace, out: TextIO) -> int:
     return 0
 
 
-def _parse_json_option(raw: str, flag: str) -> Any:
+def _cmd_events(runtime: Runtime, args: argparse.Namespace, out: TextIO) -> int:
+    """Inspect the journal events for an execution."""
+    execution_id: str = args.execution_id
+    limit: int = args.limit
+    offset: int = args.offset
+    event_type: str | None = args.type
+    after: int | None = args.after
+    before: int | None = args.before
+    as_json: bool = bool(args.json)
+
+    # Validate pagination parameters
+    if limit <= 0:
+        print("error: limit must be positive", file=sys.stderr)
+        return 2
+    if offset < 0:
+        print("error: offset must be non-negative", file=sys.stderr)
+        return 2
+
     try:
-        return json.loads(raw)
+        events = runtime.inspect_events(
+            execution_id,
+            limit=limit,
+            offset=offset,
+            event_type=event_type,
+        )
+    except ExecutionNotFoundError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
     except ValueError as exc:
-        raise AgentRuntimeError(f"{flag} must be valid JSON: {exc}") from exc
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+
+    # Further filter by sequence if --after or --before specified
+    if after is not None or before is not None:
+        filtered_events = []
+        for event in events:
+            seq = event.sequence
+            if after is not None and seq <= after:
+                continue
+            if before is not None and seq >= before:
+                continue
+            filtered_events.append(event)
+        events = filtered_events
+
+    if as_json:
+        # Output as JSON array
+        events_data = []
+        for event in events:
+            events_data.append({
+                "event_id": event.event_id,
+                "execution_id": event.execution_id,
+                "sequence": event.sequence,
+                "event_type": event.event_type,
+                "timestamp": event.timestamp,
+                "payload": event.payload,
+            })
+        print(json.dumps(events_data, indent=2), file=out)
+        return 0
+
+    # Human-readable output
+    print(f"Execution: {execution_id}", file=out)
+    print(f"Events: {len(events)} (limit={limit}, offset={offset})", file=out)
+    print(file=out)
+
+    for i, event in enumerate(events):
+        print(f"  [{i+1}] sequence={event.sequence}", file=out)
+        print(f"       type={event.event_type}", file=out)
+        print(f"       timestamp={event.timestamp}", file=out)
+        print(f"       payload={json.dumps(event.payload, sort_keys=True) if isinstance(event.payload, dict) else event.payload}", file=out)
+        print(file=out)
+
+    return 0
+
+
+def _cmd_inspect(runtime: Runtime, args: argparse.Namespace, out: TextIO) -> int:
+    """Inspect an execution's current persisted state."""
+    execution_id: str = args.execution_id
+    as_json: bool = bool(args.json)
+    detailed: bool = bool(args.detailed)
+
+    try:
+        result = runtime.inspect(execution_id)
+    except ExecutionNotFoundError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+    except CorruptCheckpointError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+    except AgentRuntimeError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+
+    if as_json:
+        data = result.to_dict()
+        if detailed:
+            calls_data = []
+            for call in result.tool_calls:
+                calls_data.append(_tool_call_to_dict_detailed(call))
+            data["tool_calls"] = calls_data
+            data["incomplete_tools"] = [item.to_dict() for item in result.incomplete_tools]
+            data["pending_retries"] = [retry.to_dict() for retry in result.pending_retries]
+        print(json.dumps(data, indent=2, default=str), file=out)
+        return 0
+
+    print(f"Execution ID: {result.execution_id}", file=out)
+    print(f"Status: {result.status}", file=out)
+    print(f"Recovery State: {result.recovery_state}", file=out)
+    print(f"Latest Journal Sequence: {result.latest_journal_sequence}", file=out)
+    print(f"Has Checkpoint: {result.checkpoint is not None}", file=out)
+    print(f"Creation Timestamp: {result.creation_timestamp}", file=out)
+    print(f"Last Update Timestamp: {result.last_update_timestamp}", file=out)
+    print(f"Creation Sequence: {result.creation_sequence}", file=out)
+    print(f"Terminal: {result.terminal}", file=out)
+    print(f"Recovery Required: {result.recovery_required}", file=out)
+
+    summary = result.summary
+    print(file=out)
+    print("Summary:", file=out)
+    print(f"  Status: {summary.status}", file=out)
+    print(f"  Recovery State: {summary.recovery_state}", file=out)
+    print(f"  Latest Sequence: {summary.latest_sequence}", file=out)
+    print(f"  Has Checkpoint: {summary.has_checkpoint}", file=out)
+    print(f"  Is Terminal: {summary.is_terminal}", file=out)
+    print(f"  Needs Recovery: {summary.needs_recovery}", file=out)
+    print(f"  Needs Resolution: {summary.needs_resolution}", file=out)
+
+    if detailed:
+        print(file=out)
+        print("Tool Calls:", file=out)
+        for call in result.tool_calls:
+            _print_tool_call_summary(out, call)
+        print(file=out)
+        print("Incomplete Tools:", file=out)
+        if result.incomplete_tools:
+            for ic in result.incomplete_tools:
+                print(f"  {ic}", file=out)
+        else:
+            print("  None", file=out)
+        print(file=out)
+        print("Pending Retries:", file=out)
+        if result.pending_retries:
+            for pr in result.pending_retries:
+                print(f"  {pr}", file=out)
+        else:
+            print("  None", file=out)
+        print(file=out)
+        print("Checkpoint:", file=out)
+        if result.checkpoint is not None:
+            cp = result.checkpoint
+            print(f"  Sequence: {cp.sequence}", file=out)
+            print(f"  Created At: {cp.created_at}", file=out)
+        else:
+            print("  None", file=out)
+
+    return 0
+
+
+def _tool_call_to_dict_detailed(call: Any) -> dict[str, Any]:
+    base = call.to_dict()
+    base["attempt_count"] = call.attempt_count
+    base["attempt"] = call.attempt
+    if call.pending_retry is not None:
+        base["pending_retry"] = call.pending_retry.to_dict()
+    if call.timeout is not None:
+        base["timeout"] = call.timeout
+        base["timeout_mode"] = call.timeout_mode
+    if call.status.name == "TIMED_OUT":
+        base["timeout_enforced"] = call.timeout_enforced
+    return base
+
+
+def _print_tool_call_summary(out: TextIO, call: Any) -> None:
+    args = ", ".join(f"{k}={v!r}" for k, v in call.arguments.items())
+    suffix = f" (attempt {call.attempt})" if call.attempt > 1 else ""
+    status_str = str(call.status)
+    print(f"  {call.tool}({args}) [{status_str}]{suffix}", file=out)
+    if call.result is not None:
+        print(f"    result: {call.result}", file=out)
+    if call.error:
+        message = (call.error or {}).get("message", "failed")
+        print(f"    error: {message}", file=out)
+    if call.pending_retry is not None:
+        print(f"    pending_retry: {call.pending_retry}", file=out)
+
+
+def _cmd_tools(runtime: Runtime, args: argparse.Namespace, out: TextIO) -> int:
+    """Inspect tool calls for an execution."""
+    execution_id: str = args.execution_id
+    as_json: bool = bool(args.json)
+    name: str | None = args.name
+    status: str | None = args.status
+    call_id: str | None = args.call
+
+    try:
+        if call_id is not None:
+            # Individual tool call inspection
+            result = inspect_tool_call(execution_id, tool_call_id=call_id)
+            tool_calls = (result,)
+        else:
+            # List tool calls with filtering using the runtime's inspector
+            inspector = runtime.inspect(execution_id)
+            tool_calls = inspector.tool_calls
+            # Apply filters if specified
+            if name is not None:
+                tool_calls = tuple(c for c in tool_calls if c.tool == name)
+            if status is not None:
+                tool_calls = tuple(c for c in tool_calls if str(c.status) == status)
+    except ExecutionNotFoundError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+    except ValueError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+    except AgentRuntimeError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+
+    if as_json:
+        # Output as JSON array
+        calls_data = []
+        for call in tool_calls:
+            calls_data.append(call.to_dict())
+        print(json.dumps(calls_data, indent=2), file=out)
+        return 0
+
+    # Human-readable output
+    print(f"Execution: {execution_id}", file=out)
+    print(f"Tool Calls: {len(tool_calls)}", file=out)
+
+    if name:
+        print(f"Filter: tool name = {name}", file=out)
+    if status:
+        print(f"Filter: status = {status}", file=out)
+
+    print(file=out)
+
+    for i, call in enumerate(tool_calls):
+        print(f"  [{i+1}] call_id={call.call_id}", file=out)
+        print(f"       tool={call.tool}", file=out)
+        print(f"       status={call.status}", file=out)
+        print(f"       attempt={call.attempt}", file=out)
+        print(f"       attempt_count={call.attempt_count}", file=out)
+        print(f"       arguments={json.dumps(call.arguments, sort_keys=True) if call.arguments else {}}", file=out)
+        if call.result is not None:
+            print(f"       result={call.result}", file=out)
+        if call.error:
+            message = (call.error or {}).get("message", "failed")
+            print(f"       error={message}", file=out)
+        if call.requested_sequence > 0:
+            print(f"       requested_sequence={call.requested_sequence}", file=out)
+        if call.started_sequence > 0:
+            print(f"       started_sequence={call.started_sequence}", file=out)
+        if call.completed_sequence > 0:
+            print(f"       completed_sequence={call.completed_sequence}", file=out)
+        if call.started_at:
+            print(f"       started_at={call.started_at}", file=out)
+        if call.pending_retry is not None:
+            print(f"       pending_retry={call.pending_retry}", file=out)
+        if call.timeout is not None:
+            print(f"       timeout={call.timeout}", file=out)
+        if call.timeout_mode is not None:
+            print(f"       timeout_mode={call.timeout_mode}", file=out)
+        if call.idempotency_key is not None:
+            print(f"       idempotency_key={call.idempotency_key}", file=out)
+        print(file=out)
+
+    return 0
+
+
+def _cmd_retries(runtime: Runtime, args: argparse.Namespace, out: TextIO) -> int:
+    """Inspect retry history for a tool call."""
+    execution_id: str = args.execution_id
+    tool_call_id: str = args.tool_call_id
+    as_json: bool = bool(args.json)
+
+    try:
+        # Get the tool call first
+        call = inspect_tool_call(execution_id, tool_call_id=tool_call_id)
+    except ExecutionNotFoundError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+    except ValueError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+    except AgentRuntimeError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+
+    # Get retry history from the call
+    attempts = call.attempts
+    attempt_count = call.attempt_count
+
+    if as_json:
+        # Build comprehensive JSON output
+        data = {
+            "call_id": call.call_id,
+            "tool": call.tool,
+            "execution_id": execution_id,
+            "total_attempts": attempt_count,
+            "attempts": [_attempt_to_dict(a) for a in attempts],
+            "pending_retry": call.pending_retry.to_dict() if call.pending_retry is not None else None,
+            "status": str(call.status),
+        }
+        print(json.dumps(data, indent=2, default=str), file=out)
+        return 0
+
+    # Human-readable output
+    print(f"Execution: {execution_id}", file=out)
+    print(f"Tool Call: {call.tool} (call_id={call.call_id})", file=out)
+    print(f"Status: {call.status}", file=out)
+    print(f"Total Attempts: {attempt_count}", file=out)
+    print(file=out)
+
+    # Display attempt history
+    print("Attempt History:", file=out)
+    for i, attempt in enumerate(attempts, 1):
+        status_str = str(attempt.status)
+        started_seq = attempt.started_sequence
+        completed_seq = attempt.completed_sequence
+        result = attempt.result
+        error = attempt.error
+        message = (error or {}).get("message", "failed") if error else None
+        scheduled_retry = attempt.scheduled_retry
+
+        print(f"  Attempt {i}:", file=out)
+        print(f"    Status: {status_str}", file=out)
+        if started_seq > 0:
+            print(f"    Started at sequence: {started_seq}", file=out)
+        if completed_seq > 0:
+            print(f"    Completed at sequence: {completed_seq}", file=out)
+        if result is not None:
+            print(f"    Result: {result}", file=out)
+        if message:
+            print(f"    Failure: {message}", file=out)
+        if scheduled_retry is not None:
+            print(f"    Scheduled Retry: {scheduled_retry}", file=out)
+        print(file=out)
+
+    # Display pending retry info
+    if call.pending_retry is not None:
+        print("Pending Retry:", file=out)
+        pr = call.pending_retry
+        print(f"  Attempt: {pr.attempt}", file=out)
+        print(f"  Failed Attempt: {pr.failed_attempt}", file=out)
+        print(f"  Delay: {pr.delay}s", file=out)
+        print(f"  Reason: {pr.reason}", file=out)
+        if pr.error:
+            message = (pr.error or {}).get("message", "failed")
+            print(f"  Error: {message}", file=out)
+        print(f"  Sequence: {pr.sequence}", file=out)
+    else:
+        print("Pending Retry: None", file=out)
+
+    return 0
+
+
+def _cmd_checkpoint(runtime: Runtime, args: argparse.Namespace, out: TextIO) -> int:
+    """Inspect checkpoint for an execution."""
+    execution_id: str = args.execution_id
+    as_json: bool = bool(args.json)
+
+    try:
+        inspector = runtime.inspect(execution_id)
+    except ExecutionNotFoundError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+    except CorruptCheckpointError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+    except AgentRuntimeError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+
+    checkpoint = inspector.checkpoint
+
+    if as_json:
+        if checkpoint is None:
+            print(json.dumps({"checkpoint": None}, indent=2), file=out)
+        else:
+            print(json.dumps({
+                "checkpoint_id": checkpoint.checkpoint_id,
+                "execution_id": checkpoint.execution_id,
+                "sequence": checkpoint.sequence,
+                "created_at": checkpoint.created_at,
+            }, indent=2), file=out)
+        return 0
+
+    # Human-readable output
+    print(f"Execution: {execution_id}", file=out)
+
+    if checkpoint is None:
+        print("Checkpoint: None (no checkpoint found)", file=out)
+    else:
+        print("Checkpoint Available: Yes", file=out)
+        print(f"Checkpoint Sequence: {checkpoint.sequence}", file=out)
+        print(f"Created At: {checkpoint.created_at}", file=out)
+        print(f"Checkpoint ID: {checkpoint.checkpoint_id}", file=out)
+
+    return 0
+
+
+def _attempt_to_dict(attempt: Any) -> dict[str, Any]:
+    return {
+        "attempt": attempt.attempt,
+        "status": str(attempt.status),
+        "started_sequence": attempt.started_sequence,
+        "completed_sequence": attempt.completed_sequence,
+        "started_at": attempt.started_at,
+        "result": attempt.result,
+        "error": attempt.error,
+        "scheduled_retry": attempt.scheduled_retry.to_dict() if attempt.scheduled_retry is not None else None,
+    }
+
+
 # -- mismatch report ------------------------------------------------------
 
 
@@ -434,4 +1010,12 @@ def main(argv: Sequence[str] | None = None, *, out: TextIO | None = None) -> int
 
 if __name__ == "__main__":  # pragma: no cover - module entry point
     raise SystemExit(main())
+
+
+def _parse_json_option(raw: str, flag: str) -> Any:
+    """Parse a JSON string argument, raising AgentRuntimeError on failure."""
+    try:
+        return json.loads(raw)
+    except ValueError as exc:
+        raise AgentRuntimeError(f"{flag} must be valid JSON: {exc}") from exc
 
