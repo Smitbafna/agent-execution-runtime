@@ -579,7 +579,7 @@ def _cmd_events(runtime: Runtime, args: argparse.Namespace, out: TextIO) -> int:
                 "sequence": event.sequence,
                 "event_type": event.event_type,
                 "timestamp": event.timestamp,
-                "payload": event.payload,
+                "payload": dict(event.payload),
             })
         print(json.dumps(events_data, indent=2), file=out)
         return 0
