@@ -39,12 +39,14 @@ __all__ = [
     "initial_state",
     "apply_event",
     "reconstruct_state",
+    "reconstruct_historical_state",
     "detect_incomplete_tools",
     "detect_pending_retries",
     "resolve_status",
     "classify_recovery",
     "finalize_state",
     "replace_state",
+    "HistoricalState",
 ]
 
 
@@ -966,3 +968,231 @@ def reconstruct_state(events: Iterable[Event]) -> ExecutionState:
     for event in events:
         state = apply_event(state, event)
     return finalize_state(state)
+
+
+def reconstruct_historical_state(
+    events: list[Event],
+    target_sequence: int,
+    execution_id: str | None = None,
+) -> HistoricalState:
+    """Reconstruct execution state at a target journal sequence.
+
+    Fold the event stream through :func:`apply_event`, processing only events
+    with sequence numbers less than or equal to ``target_sequence``, preserving
+    original event ordering.
+
+    Args:
+        events: The full event journal for an execution, ordered by sequence.
+        target_sequence: The sequence number to reconstruct state at.
+        execution_id: Optional execution ID; if provided, events belonging to
+            a different execution are ignored.
+
+    Returns:
+        A :class:`HistoricalState` representing the state after all events up to
+        and including the target sequence have been applied.
+
+    Raises:
+        StateReconstructionError: If the target sequence is invalid or events
+            cannot be applied.
+        ValueError: If the target sequence is negative or zero inappropriately.
+    """
+    if target_sequence < 0:
+        raise ValueError(
+            f"Target sequence must be non-negative, got {target_sequence}"
+        )
+
+    if target_sequence == 0:
+        # Sequence zero means no events applied; return the initial state.
+        from .state import initial_state as _initial_state
+
+        hs = _initial_state(execution_id or "")
+        return HistoricalState(
+            execution_id=hs.execution_id,
+            target_sequence=0,
+            status=hs.status,
+            goal=hs.goal,
+            last_sequence=hs.last_sequence,
+            result=hs.result,
+            error=hs.error,
+            tool_calls=hs.tool_calls,
+            incomplete_tools=hs.incomplete_tools,
+            pending_retries=hs.pending_retries,
+            pending_idempotency=hs.pending_idempotency,
+            creation_timestamp=hs.creation_timestamp,
+            last_update_timestamp=hs.last_update_timestamp,
+            last_applied_event=None,
+        )
+
+    # Filter events: only process events with sequence <= target_sequence
+    # that belong to the right execution (if execution_id is provided).
+    filtered_events: list[Event] = []
+    for event in events:
+        if event.sequence > target_sequence:
+            # We stop processing here; events after the target are never applied.
+            # Since events are ordered by sequence, we can break.
+            break
+        if execution_id is not None and event.execution_id != execution_id:
+            continue
+        filtered_events.append(event)
+
+    # Now apply events through apply_event, stopping at target_sequence
+    state = initial_state(execution_id or "")
+    last_applied: str | None = None
+
+    for event in filtered_events:
+        # event.sequence is guaranteed <= target_sequence due to filtering above
+        state = apply_event(state, event)
+        last_applied = event.event_id
+
+    # Finalize the state (adds incomplete_tools, resolves status)
+    state = finalize_state(state)
+
+    # Get timestamps from events
+    creation_timestamp: str | None = None
+    last_update_timestamp: str | None = None
+
+    # Find the first and last events for timestamps
+    if filtered_events:
+        # The first event's timestamp is the creation time
+        creation_timestamp = filtered_events[0].timestamp
+        last_update_timestamp = filtered_events[-1].timestamp
+
+    return HistoricalState(
+        execution_id=state.execution_id,
+        target_sequence=target_sequence,
+        status=state.status,
+        goal=state.goal,
+        last_sequence=state.last_sequence,
+        result=state.result,
+        error=state.error,
+        tool_calls=state.tool_calls,
+        incomplete_tools=state.incomplete_tools,
+        pending_retries=state.pending_retries,
+        pending_idempotency=state.pending_idempotency,
+        creation_timestamp=creation_timestamp,
+        last_update_timestamp=last_update_timestamp,
+        last_applied_event=last_applied,
+    )
+
+
+def initial_state_hs(execution_id: str = "") -> HistoricalState:
+    """Create a HistoricalState representing an execution with no events yet."""
+    from .state import initial_state as _initial_state_exec
+
+    base = _initial_state_exec(execution_id)
+    return HistoricalState(
+        execution_id=base.execution_id,
+        target_sequence=0,
+        status=base.status,
+        goal=base.goal,
+        last_sequence=base.last_sequence,
+        result=base.result,
+        error=base.error,
+        tool_calls=base.tool_calls,
+        incomplete_tools=base.incomplete_tools,
+        pending_retries=base.pending_retries,
+        pending_idempotency=base.pending_idempotency,
+        creation_timestamp=base.creation_timestamp,
+        last_update_timestamp=base.last_update_timestamp,
+        last_applied_event=None,
+    )
+
+
+@dataclass(frozen=True, slots=True)
+class HistoricalState:
+    """Immutable result of historical state reconstruction.
+
+    Represents the execution state at a specific point in journal history.
+    All fields are plain Python types or frozen dataclasses for safe
+    serialization and read-only access.
+
+    Attributes:
+        execution_id: The execution identifier.
+        target_sequence: The journal sequence number this state represents.
+        status: The reconstructed execution status.
+        goal: The execution goal, if any.
+        last_sequence: The last event sequence applied.
+        result: The execution result, if completed.
+        error: The execution error, if any.
+        tool_calls: Reconstructed tool calls visible at this point.
+        incomplete_tools: Tool calls left open (no recorded outcome).
+        pending_retries: Retries scheduled but not yet started.
+        pending_idempotency: Idempotency keys held without outcome.
+        creation_timestamp: When the execution was created.
+        last_update_timestamp: When the execution was last updated.
+        last_applied_event: The last event that was applied.
+    """
+
+    execution_id: str
+    target_sequence: int
+    status: str
+    goal: str | None = None
+    last_sequence: int = 0
+    result: Any = None
+    error: Mapping[str, Any] | None = None
+    tool_calls: tuple = ()
+    incomplete_tools: tuple = ()
+    pending_retries: tuple = ()
+    pending_idempotency: tuple = ()
+    creation_timestamp: str | None = None
+    last_update_timestamp: str | None = None
+    last_applied_event: str | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        """JSON-serialize the historical state."""
+        return {
+            "execution_id": self.execution_id,
+            "target_sequence": self.target_sequence,
+            "status": self.status,
+            "goal": self.goal,
+            "last_sequence": self.last_sequence,
+            "result": self.result,
+            "error": dict(self.error) if self.error else None,
+            "tool_calls": [call.to_dict() for call in self.tool_calls],
+            "incomplete_tools": [item.to_dict() for item in self.incomplete_tools],
+            "pending_retries": [retry.to_dict() for retry in self.pending_retries],
+            "pending_idempotency": [
+                record.to_dict() for record in self.pending_idempotency
+            ],
+            "creation_timestamp": self.creation_timestamp,
+            "last_update_timestamp": self.last_update_timestamp,
+            "last_applied_event": self.last_applied_event,
+        }
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> "HistoricalState":
+        """Rebuild a HistoricalState from ``to_dict()`` output."""
+        return cls(
+            execution_id=data["execution_id"],
+            target_sequence=int(data["target_sequence"]),
+            status=data["status"],
+            goal=data.get("goal"),
+            last_sequence=int(data.get("last_sequence") or 0),
+            result=data.get("result"),
+            error=data.get("error"),
+            tool_calls=tuple(
+                ToolCall.from_dict(item) for item in data.get("tool_calls") or ()
+            ),
+            incomplete_tools=tuple(
+                IncompleteTool.from_dict(item)
+                for item in data.get("incomplete_tools") or ()
+            ),
+            pending_retries=tuple(
+                PendingRetry.from_dict(item)
+                for item in data.get("pending_retries") or ()
+            ),
+            pending_idempotency=tuple(
+                record for record in data.get("pending_idempotency") or ()
+            ),
+            creation_timestamp=data.get("creation_timestamp"),
+            last_update_timestamp=data.get("last_update_timestamp"),
+            last_applied_event=data.get("last_applied_event"),
+        )
+
+    def __repr__(self) -> str:
+        return (
+            f"HistoricalState(execution_id={self.execution_id!r}, "
+            f"target_sequence={self.target_sequence}, "
+            f"status={self.status!r}, "
+            f"last_sequence={self.last_sequence})"
+        )
