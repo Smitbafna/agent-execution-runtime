@@ -12,26 +12,30 @@ or modifying any existing journal/checkpoint/recovery semantics.
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from typing import Any
 
 from .checkpoints import CheckpointStore
+from .events import Event
 from .exceptions import ExecutionNotFoundError
 from .journal import EventJournal
 from .recovery import RecoveryInfo
 from .state import (
     ExecutionStatus,
+    HistoricalState,
     detect_pending_retries,
 )
 from .storage import SQLiteStore
 
 __all__ = [
+    "ExecutionInspection",
+    "HistoricalInspectionResult",
     "InspectionResult",
     "InspectionSummary",
-    "ExecutionInspection",
-    "inspect_execution",
-    "inspect_tool_calls",
-    "inspect_tool_call",
     "inspect_checkpoint",
+    "inspect_execution",
+    "inspect_tool_call",
+    "inspect_tool_calls",
 ]
 
 
@@ -893,3 +897,76 @@ def inspect_checkpoint(
         "sequence": checkpoint.sequence,
         "created_at": checkpoint.created_at,
     }
+
+
+@dataclass(frozen=True, slots=True)
+class HistoricalInspectionResult:
+    """Immutable result of historical state inspection at a specific sequence.
+
+    Represents the execution state at a specific point in journal history,
+    as reconstructed from the event journal using the M6.1 reconstruction
+    engine. All fields are plain Python types or frozen dataclasses for safe
+    serialization and read-only access.
+
+    Attributes:
+        execution_id: The execution identifier.
+        requested_sequence: The journal sequence number that was requested.
+        historical_state: The :class:`HistoricalState` representing the state
+            after all events up to and including the requested sequence have been applied.
+        event_at_sequence: The event at the requested sequence, if present; otherwise ``None``.
+        previous_event: The event immediately before the requested sequence, if any.
+        next_event: The event immediately after the requested sequence, if any.
+        sequence_corresponds_to_event: ``True`` when the requested sequence
+            corresponds to an actual event in the journal.
+    """
+
+    execution_id: str
+    requested_sequence: int
+    historical_state: HistoricalState
+    event_at_sequence: Event | None = None
+    previous_event: Event | None = None
+    next_event: Event | None = None
+    sequence_corresponds_to_event: bool = False
+
+    def to_dict(self) -> dict[str, Any]:
+        """JSON-serialize the historical inspection result."""
+        return {
+            "execution_id": self.execution_id,
+            "requested_sequence": self.requested_sequence,
+            "historical_state": self.historical_state.to_dict(),
+            "event_at_sequence": (
+                self.event_at_sequence.to_dict() if self.event_at_sequence else None
+            ),
+            "previous_event": (
+                self.previous_event.to_dict() if self.previous_event else None
+            ),
+            "next_event": (
+                self.next_event.to_dict() if self.next_event else None
+            ),
+            "sequence_corresponds_to_event": self.sequence_corresponds_to_event,
+        }
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> "HistoricalInspectionResult":
+        """Rebuild a :class:`HistoricalInspectionResult` from ``to_dict()`` output."""
+        return cls(
+            execution_id=data["execution_id"],
+            requested_sequence=int(data["requested_sequence"]),
+            historical_state=HistoricalState.from_dict(data["historical_state"]),
+            event_at_sequence=(
+                Event.from_dict(data["event_at_sequence"])
+                if data.get("event_at_sequence") is not None
+                else None
+            ),
+            previous_event=(
+                Event.from_dict(data["previous_event"])
+                if data.get("previous_event") is not None
+                else None
+            ),
+            next_event=(
+                Event.from_dict(data["next_event"])
+                if data.get("next_event") is not None
+                else None
+            ),
+            sequence_corresponds_to_event=data.get("sequence_corresponds_to_event", False),
+        )

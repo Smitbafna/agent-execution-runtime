@@ -197,6 +197,7 @@ from .timeout import (
     resolve_timeout,
     resolve_timeout_mode,
 )
+from .inspection import HistoricalInspectionResult
 from .tools import Tool, ToolRegistry, tool
 
 #: The single source of truth for the package version. ``pyproject.toml``
@@ -211,6 +212,7 @@ __all__ = [
     "Runtime",
     "Execution",
     "AmbiguousTimeoutError",
+    "HistoricalInspectionResult",
     # journal / storage
     "EventJournal",
     "SQLiteStore",
@@ -323,6 +325,7 @@ __all__ = [
     "TimeoutEnforcementError",
     "UnsupportedTimeoutError",
     "AmbiguousTimeoutError",
+    "HistoricalInspectionResult",
     "RetryableToolError",
     "PermanentToolError",
     "RetryConfigurationError",

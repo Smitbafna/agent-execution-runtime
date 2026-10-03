@@ -12,12 +12,13 @@ back, starting from its latest checkpoint instead of from the first event.
 
 from __future__ import annotations
 
-from typing import Any, Callable, Iterable
+from collections.abc import Callable, Iterable
+from typing import Any
 
 from .checkpoints import Checkpoint, CheckpointStore
 from .events import Event, EventType, new_id
+from .exceptions import EventNotFoundError, ExecutionExistsError
 from .execution import Execution
-from .exceptions import ExecutionExistsError
 from .idempotency import (
     IdempotencyAction,
     IdempotencyRecord,
@@ -26,13 +27,14 @@ from .idempotency import (
     StoreIdempotencyGuard,
     unresolved_records,
 )
+from .inspection import HistoricalInspectionResult, InspectionResult
 from .journal import EventJournal
-from .replay import ReplayEngine, ReplayResult, ReplayStep
 from .recovery import RecoveryInfo, recover_execution
+from .replay import ReplayEngine, ReplayResult, ReplayStep
 from .retry import RealSleeper, RetryPolicy, Sleeper
 from .state import ExecutionState, reconstruct_state
 from .storage import DbPath, SQLiteStore
-from .tools import Tool, ToolRegistry, tool  # noqa: F401 - ``tool`` is the decorator
+from .tools import Tool, ToolRegistry, tool
 
 __all__ = ["Runtime"]
 
@@ -215,6 +217,106 @@ class Runtime:
             store=self.store,
         )
 
+
+    def inspect_at(self, execution_id: str, sequence: int) -> HistoricalInspectionResult:
+        """Inspect an execution at a specific journal sequence.
+
+        Reconstructs the execution state as it existed after all events up to
+        and including the requested sequence number have been applied. This
+        is a read-only operation that never modifies the live execution,
+        checkpoints, or journal.
+
+        Args:
+            execution_id: The execution identifier (``exec_...``) to inspect.
+            sequence: The journal sequence number to inspect state at.
+                ``0`` returns the initial state (no events applied).
+                ``sequence > 0`` reconstructs state after applying all events
+                with sequence numbers <= the requested value.
+
+        Returns:
+            A :class:`HistoricalInspectionResult` containing the historical
+            execution state at the requested sequence, including event context.
+
+        Raises:
+            ExecutionNotFoundError: When no execution exists with the given ID.
+            ValueError: When the sequence is negative.
+            StateReconstructionError: When events cannot be applied.
+        """
+        from agent_runtime.inspection import HistoricalInspectionResult
+
+        if sequence < 0:
+            raise ValueError(
+                f"Sequence must be non-negative, got {sequence}"
+            )
+
+        # Validate execution ID exists in the journal
+        if not self.journal.has_execution(execution_id):
+            from .exceptions import ExecutionNotFoundError
+
+            raise ExecutionNotFoundError(
+                f"No journal found for execution {execution_id!r}"
+            )
+
+        # Get the full event history for this execution
+        events = self.journal.get_events(execution_id)
+
+        # Reconstruct historical state at the target sequence using M6.1 engine
+        from .state import reconstruct_historical_state
+
+        historical_state = reconstruct_historical_state(
+            events, sequence, execution_id=execution_id
+        )
+
+        # Get event context
+        event_at_sequence: Event | None = None
+        previous_event: Event | None = None
+        next_event: Event | None = None
+        sequence_corresponds_to_event = False
+
+        if sequence > 0:
+            # Try to get the event at the requested sequence
+            try:
+                event_at_sequence = self.journal.get_event(
+                    execution_id, sequence
+                )
+                sequence_corresponds_to_event = True
+            except EventNotFoundError:
+                # Event not found at this sequence (e.g., sequence beyond last)
+                # The reconstructed state will be the same as at last_sequence
+                pass
+
+            # Get the previous event (the event immediately before the requested sequence)
+            if sequence > 1:
+                events_before = self.journal.get_events_before(
+                    execution_id, sequence
+                )
+                if events_before:
+                    previous_event = events_before[-1]
+
+            # Get the next event (the event immediately after the requested sequence)
+            events_after = self.journal.get_events_after(
+                execution_id, sequence
+            )
+            if events_after:
+                next_event = events_after[0]
+        elif sequence == 0:
+            # Sequence 0: initial state, no events applied
+            event_at_sequence = None
+            previous_event = None
+            next_event = None
+            sequence_corresponds_to_event = False
+        # If sequence > last_sequence, the state is the same as last_sequence
+        # but there is no event at the requested sequence
+
+        return HistoricalInspectionResult(
+            execution_id=execution_id,
+            requested_sequence=sequence,
+            historical_state=historical_state,
+            event_at_sequence=event_at_sequence,
+            previous_event=previous_event,
+            next_event=next_event,
+            sequence_corresponds_to_event=sequence_corresponds_to_event,
+        )
     def inspect_events(
         self,
         execution_id: str,
@@ -454,7 +556,7 @@ class Runtime:
     def close(self) -> None:
         self.store.close()
 
-    def __enter__(self) -> "Runtime":
+    def __enter__(self) -> Runtime:
         return self
 
     def __exit__(self, *exc_info: object) -> None:

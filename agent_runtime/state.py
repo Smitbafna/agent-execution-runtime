@@ -1001,11 +1001,12 @@ def reconstruct_historical_state(
             f"Target sequence must be non-negative, got {target_sequence}"
         )
 
+    # Import helper here to avoid circular imports at module level
+    from .state import initial_state, detect_pending_retries
+
     if target_sequence == 0:
         # Sequence zero means no events applied; return the initial state.
-        from .state import initial_state as _initial_state
-
-        hs = _initial_state(execution_id or "")
+        hs = initial_state(execution_id or "")
         return HistoricalState(
             execution_id=hs.execution_id,
             target_sequence=0,
@@ -1016,10 +1017,10 @@ def reconstruct_historical_state(
             error=hs.error,
             tool_calls=hs.tool_calls,
             incomplete_tools=hs.incomplete_tools,
-            pending_retries=hs.pending_retries,
-            pending_idempotency=hs.pending_idempotency,
-            creation_timestamp=hs.creation_timestamp,
-            last_update_timestamp=hs.last_update_timestamp,
+            pending_retries=(),  # Initial state has no pending retries
+            pending_idempotency=(),  # Initial state has no pending idempotency
+            creation_timestamp=None,  # No events yet, no creation timestamp
+            last_update_timestamp=None,  # No events yet, no update timestamp
             last_applied_event=None,
         )
 
@@ -1057,6 +1058,9 @@ def reconstruct_historical_state(
         creation_timestamp = filtered_events[0].timestamp
         last_update_timestamp = filtered_events[-1].timestamp
 
+    # Detect pending retries from the reconstructed state
+    pending_retries = detect_pending_retries(state)
+
     return HistoricalState(
         execution_id=state.execution_id,
         target_sequence=target_sequence,
@@ -1067,8 +1071,8 @@ def reconstruct_historical_state(
         error=state.error,
         tool_calls=state.tool_calls,
         incomplete_tools=state.incomplete_tools,
-        pending_retries=state.pending_retries,
-        pending_idempotency=state.pending_idempotency,
+        pending_retries=pending_retries,
+        pending_idempotency=(),  # Idempotency requires access to the idempotency store
         creation_timestamp=creation_timestamp,
         last_update_timestamp=last_update_timestamp,
         last_applied_event=last_applied,
